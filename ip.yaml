@@ -1,6 +1,6 @@
 name: spis
 version: 0.1.0
-spec: '0.2'
+spec: '0.3'
 kind: ip
 lang: bsv
 identity:
@@ -21,6 +21,13 @@ contract:
     aw: 12
     dw: 32
 params: {}
+features:
+  mode3:
+    type: bool
+    default: false
+  burst:
+    type: bool
+    default: true
 test:
   # 一次一笔的发起方，按契约可以不看 ready
   deadread:

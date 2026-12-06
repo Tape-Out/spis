@@ -17,7 +17,8 @@ import RegIf::*;
 // 读寄存器可能有副作用（收 FIFO 出一个字节、读清的状态位），不许为了赶时间多读下一个。
 
 typedef struct {
-  Bit#(0) none;
+  Bool mode3;
+  Bool burst;
 } SpisCfg;
 
 interface SpisPins;
@@ -34,7 +35,7 @@ interface SpisIfc#(numeric type aw, numeric type dw);
   interface SpisPins pins;
 endinterface
 
-typedef enum { Cmd, Addr, Count, Dummy, Data, Status, Ident, Skip } Ph deriving (Bits, Eq, FShow);
+typedef enum { Cmd, Addr, Count, Dummy, Data, Status, Ident, ArchId, Skip } Ph deriving (Bits, Eq, FShow);
 
 function Bit#(8) ident(Bit#(2) k);
   case (k)
@@ -45,16 +46,28 @@ function Bit#(8) ident(Bit#(2) k);
   endcase
 endfunction
 
+function Bit#(8) archByte(Bit#(3) k, Bool mode3, Bool burst);
+  case (k)
+    0: return 8'h06;
+    1: return 8'h00;
+    2: return 8'h00;
+    3: return 8'h15;
+    7: return {6'h0, pack(burst), pack(mode3)};
+    default: return 8'h00;
+  endcase
+endfunction
+
 module mkSpis#(SpisCfg cfg)(SpisIfc#(aw, dw));
   // 两级同步；取沿用的是第二级与它的上一拍，三根线经同样的延迟，相互对齐
-  Reg#(Bit#(3)) s1   <- mkReg(3'b010);
-  Reg#(Bit#(3)) s2   <- mkReg(3'b010);
-  Reg#(Bit#(1)) sckp <- mkReg(0);
+  Bit#(3) rstSync = cfg.mode3 ? 3'b110 : 3'b010;
+  Reg#(Bit#(3)) s1   <- mkReg(rstSync);
+  Reg#(Bit#(3)) s2   <- mkReg(rstSync);
+  Reg#(Bit#(1)) sckp <- mkReg(pack(cfg.mode3));
 
   Reg#(Ph)       ph    <- mkReg(Cmd);
   Reg#(Bit#(3))  bitc  <- mkReg(0);
   Reg#(Bit#(7))  rx    <- mkReg(0);
-  Reg#(Bit#(2))  k     <- mkReg(0);
+  Reg#(Bit#(3))  k     <- mkReg(0);
   Reg#(Bool)     rd    <- mkReg(False);
   Reg#(Bool)     burst <- mkReg(False);
   Reg#(Bit#(8))  left  <- mkReg(0);     // 当前这一字之后还要读几个
@@ -101,7 +114,7 @@ module mkSpis#(SpisCfg cfg)(SpisIfc#(aw, dw));
     Ph p = ph;
     Bit#(3) bc = bitc;
     Bit#(7) r = rx;
-    Bit#(2) kk = k;
+    Bit#(3) kk = k;
     Bool isRd = rd;
     Bool bst = burst;
     Bit#(8) lf = left;
@@ -130,7 +143,10 @@ module mkSpis#(SpisCfg cfg)(SpisIfc#(aw, dw));
             case (b)
               8'h02: begin p = Addr; isRd = False; end
               8'h03: begin p = Addr; isRd = True; bst = False; end
-              8'h0B: begin p = Addr; isRd = True; bst = True; end
+              8'h0B: begin
+                if (cfg.burst) begin p = Addr; isRd = True; bst = True; end
+                else p = Skip;
+              end
               8'h05: begin
                 p = Status;
                 tx = {6'b0, pack(fst), pack(be)};
@@ -138,6 +154,7 @@ module mkSpis#(SpisCfg cfg)(SpisIfc#(aw, dw));
                 fst = False;
               end
               8'h9F: begin p = Ident; tx = ident(0); kk = 1; end
+              8'h9E: begin p = ArchId; tx = archByte(0, cfg.mode3, cfg.burst); kk = 1; end
               default: p = Skip;
             endcase
           end
@@ -195,7 +212,11 @@ module mkSpis#(SpisCfg cfg)(SpisIfc#(aw, dw));
             end
           end
           Ident: begin
-            tx = ident(kk);
+            tx = ident(truncate(kk));
+            kk = kk + 1;
+          end
+          ArchId: begin
+            tx = archByte(kk, cfg.mode3, cfg.burst);
             kk = kk + 1;
           end
           default: begin

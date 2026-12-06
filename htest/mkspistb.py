@@ -20,6 +20,11 @@ import sys
 out = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve()
 out.mkdir(parents=True, exist_ok=True)
 cfg = json.loads(sys.argv[2]) if len(sys.argv) > 2 else {}
+label = cfg.get("label", "")
+knobs = cfg.get("knobs", {})
+mode3 = bool(knobs.get("mode3", False))
+burst = bool(knobs.get("burst", True))
+cap_byte = (2 if burst else 0) | (1 if mode3 else 0)
 
 HALF = 4
 
@@ -59,16 +64,23 @@ W0, W1 = 0x11223344, 0x55667788
 X = [0xCAFEF00D, 0x0BADBEEF, 0x13579BDF]
 
 tx([0x9F, 0, 0, 0, 0, 0], [None, 0x53, 0x50, 0x49, 0x53, 0x53])
+tx([0x9E] + [0] * 8, [None, 0x06, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, cap_byte])
 tx([0x02, *addr(0x10), *be(W0), *be(W1)], [None] * 13)
-read(0x10, [W0, W1])
-read(0x40, [pat(0x10), pat(0x11), pat(0x12), pat(0x13)])
+if burst:
+    read(0x10, [W0, W1])
+    read(0x40, [pat(0x10), pat(0x11), pat(0x12), pat(0x13)])
+else:
+    read(0x10, [W0])
+    read(0x14, [W1])
+    tx([0x0B, *addr(0x10), 1, 0, 0, 0, 0, 0], [None] * 7 + [0, 0, 0, 0])
 tx([0x05, 0], [None, 0x00])
 # 存储的最后一个字后面紧挨着回错的地址：只读说好的那几个字，状态字就还是 0。
 # 读完多给几个字节也只出 0，不上总线
 read(0x3FC, [pat(0xFF)])
 tx([0x05, 0], [None, 0x00])
-read(0x3F0, [pat(0xFC), pat(0xFD), pat(0xFE), pat(0xFF)])
-tx([0x05, 0], [None, 0x00])
+if burst:
+    read(0x3F0, [pat(0xFC), pat(0xFD), pat(0xFE), pat(0xFF)])
+    tx([0x05, 0], [None, 0x00])
 tx([0x03, *addr(0x3FC), 0] + [0] * 12, [None] * 6 + be(pat(0xFF)) + [0] * 8)
 tx([0x05, 0], [None, 0x00])
 tx([0x02, *addr(0x2000), *be(0xDEADBEEF)], [None] * 9)
@@ -79,7 +91,11 @@ read(0x14, [W1])
 read(0x3000, [None])
 tx([0x05, 0], [None, 0x02])
 tx([0x02, *addr(0x80), *(b for w in X for b in be(w))], [None] * 17)
-read(0x80, X)
+if burst:
+    read(0x80, X)
+else:
+    for j, xw in enumerate(X):
+        read(0x80 + 4 * j, [xw])
 tx([0x05, 0], [None, 0x00])
 
 N = len(seq)
@@ -89,7 +105,7 @@ rows = "\n".join(f"    {i}: return {{1'b{int(last)}, 1'b{int(w is not None)}, 8'
 CHECKS = [(4, W0), (5, W1), (0x20, X[0]), (0x21, X[1]), (0x22, X[2]), (0x23, pat(0x23))]
 checks = "\n".join(f"    {j}: return {{8'h{i:02X}, 32'h{v:08X}}};" for j, (i, v) in enumerate(CHECKS))
 
-(out / "SpisTb.bsv").write_text(f'''package SpisTb;
+(out / f"Spis{label}Tb.bsv").write_text(f'''package Spis{label}Tb;
 
 import RegFile::*;
 import RegIf::*;
@@ -118,8 +134,8 @@ function Bit#(40) check(Bit#(4) j);
 endfunction
 
 (* synthesize *)
-module mkSpisTb(Empty);
-  SpisIfc#(12, 32) dut <- mkSpis(SpisCfg {{ }});
+module mkSpis{label}Tb(Empty);
+  SpisIfc#(12, 32) dut <- mkSpis(SpisCfg {{ mode3: {str(mode3)}, burst: {str(burst)} }});
   RegFile#(Bit#(8), Bit#(32)) mem <- mkRegFileFull;
 
   Reg#(St)       st   <- mkReg(Init);
@@ -128,7 +144,7 @@ module mkSpisTb(Empty);
   Reg#(Bit#(3))  bitn <- mkReg(7);
   Reg#(Bit#(8))  div  <- mkReg(0);
   Reg#(Bit#(8))  got  <- mkReg(0);
-  Reg#(Bit#(1))  sck  <- mkReg(0);
+  Reg#(Bit#(1))  sck  <- mkReg({1 if mode3 else 0});
   Reg#(Bit#(1))  csn  <- mkReg(1);
   Reg#(Bit#(1))  mosi <- mkReg(0);
   Reg#(Bool)     bad  <- mkReg(False);
@@ -209,6 +225,7 @@ module mkSpisTb(Empty);
           div <= 0;
           bitn <= 7;
           mosi <= sendB[7];
+          {'sck <= 0;' if mode3 else ''}
           st <= Low;
         end else div <= div + 1;
       end
@@ -223,23 +240,26 @@ module mkSpisTb(Empty);
       High: begin
         if (div == {HALF - 1}) begin
           div <= 0;
-          sck <= 0;
           if (bitn == 0) begin
             if (cur[16] == 1 && got != cur[15:8]) begin
               $display("FAIL byte %0d: got %h, want %h", idx, got, cur[15:8]);
               bad <= True;
             end
-            if (cur[17] == 1) st <= Tail;
-            else begin
+            if (cur[17] == 1) begin
+              sck <= {1 if mode3 else 0};
+              st <= Tail;
+            end else begin
               let nx = step(idx + 1);
               idx <= idx + 1;
               bitn <= 7;
               mosi <= nx[7];
+              sck <= 0;
               st <= Low;
             end
           end else begin
             bitn <= bitn - 1;
             mosi <= sendB[bitn - 1];
+            sck <= 0;
             st <= Low;
           end
         end else div <= div + 1;
